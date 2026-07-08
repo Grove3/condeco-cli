@@ -1,0 +1,18 @@
+# Keep the build context small and reproducible: never ship local build
+# output, IDE state, git metadata or host config/secrets into the image.
+**/bin/
+**/obj/
+**/.vs/
+.git/
+.github/
+.vscode/
+.idea/
+
+# Local runtime files — the config is mounted at runtime, not baked in.
+config.ini
+cron.log
+*.log
+
+# Docs / meta that don't affect the build.
+*.md
+LICENSE.txt

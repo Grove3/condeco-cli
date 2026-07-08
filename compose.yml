@@ -11,5 +11,14 @@ services:
       - ./config.ini:/app/config.ini
     environment:
       - TZ=Australia/Brisbane
+      # --- Scheduling (cron expressions are interpreted in TZ above) ---
+      # Autobook: Sunday 23:58 (the app's suggested time) - starts 2m before the
+      # Monday-midnight rollover and waits it out, booking the instant it opens.
+      - ENABLE_AUTOBOOK=true
+      - AUTOBOOK_CRON=58 23 * * 0
+      - AUTOBOOK_ARGS=--autobook --wait-for-rollover 30
+      # Check-in: weekdays 07:00.
       - ENABLE_CHECKIN=true
+      - CHECKIN_CRON=0 7 * * 1-5
+      - CHECKIN_ARGS=--checkin
     # entrypoint: ["tail", "-f", "/dev/null"]
