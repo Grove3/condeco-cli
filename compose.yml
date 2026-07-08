@@ -1,0 +1,15 @@
+
+services:
+  condeco-cli:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fiddyschmitt/condeco-cli:latest
+    container_name: condeco-cli-container
+    restart: unless-stopped
+    volumes:
+      - ./config.ini:/app/config.ini
+    environment:
+      - TZ=Australia/Brisbane
+      - ENABLE_CHECKIN=true
+    # entrypoint: ["tail", "-f", "/dev/null"]
