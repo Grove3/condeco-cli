@@ -1,11 +1,14 @@
-﻿using libCondeco.Extensions;
+﻿using libCondeco.EpturaOne;
+using libCondeco.Extensions;
 using libCondeco.Model.Bookings;
 using libCondeco.Model.Common;
 using libCondeco.Model.Mobile.Responses;
 using libCondeco.Model.People;
 using libCondeco.Model.Space;
 using libCondeco.Model.Web.Responses;
+using libCondeco.Web;
 using Newtonsoft.Json.Linq;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
@@ -15,7 +18,7 @@ namespace libCondeco
 {
     public class CondecoMobile : ICondeco
     {
-        readonly HttpClientHandler clientHandler;
+        readonly HttpMessageHandler clientHandler;
         readonly HttpClient client;
 
         string userIdLong = string.Empty;
@@ -24,18 +27,20 @@ namespace libCondeco
 
         public string BaseUrl { get; }
 
-        public CondecoMobile(string baseUrl)
+        public CondecoMobile(IHttpClientFactory httpClientFactory, string baseUrl)
         {
-            clientHandler = new HttpClientHandler
+            baseUrl = baseUrl.NormalizeBaseUrl();
+
+            clientHandler = new SocketsHttpHandler
             {
-                CookieContainer = new CookieContainer()
+                CookieContainer = new CookieContainer(),
+                ConnectTimeout = TimeSpan.FromMinutes(15)
             };
 
-            client = new HttpClient(clientHandler)
-            {
-                BaseAddress = new Uri(baseUrl),
-                Timeout = TimeSpan.FromSeconds(30)
-            };
+            client = httpClientFactory.CreateClient(clientHandler);
+            client.BaseAddress = new Uri(baseUrl);
+            client.Timeout = TimeSpan.FromMinutes(15);
+
             BaseUrl = baseUrl;
         }
 
@@ -64,6 +69,284 @@ namespace libCondeco
                 loginSuccessful = true;
 
                 return (true, "");
+            }
+        }
+
+        public SsoConfig? DetectSso()
+        {
+            string? appVersion = null;
+            var url = client.BaseAddress?.Host ?? "";
+
+            try
+            {
+                var systemInfoResponse = client.GetAsync("/api/systeminfo").Result;
+                if (systemInfoResponse.IsSuccessStatusCode)
+                {
+                    var json = systemInfoResponse.Content.ReadAsStringAsync().Result;
+                    var obj = JObject.Parse(json);
+                    appVersion = obj["appVersion"]?.ToString();
+
+                    var ssoConfig = SsoLogin.ParseFromSystemInfo(obj);
+                    if (ssoConfig != null) return ssoConfig;
+                }
+            }
+            catch { }
+
+            if (appVersion == null)
+            {
+                Console.WriteLine("[SSO] No appVersion from systeminfo — cannot decrypt GlobalSettings.");
+                return null;
+            }
+
+            try
+            {
+                var globalSettingsResponse = client.GetAsync("/MobileAPI/DeskBookingService.svc/Configuration/GetGlobalSettings").Result;
+                if (globalSettingsResponse.IsSuccessStatusCode)
+                {
+                    var json = globalSettingsResponse.Content.ReadAsStringAsync().Result;
+                    var ver = appVersion;
+                    return SsoLogin.ParseFromGlobalSettings(json, value => Decrypt(value, url, ver));
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        //Detects whether this tenant is on the Eptura One ("platform") backend and, if so, returns
+        //the resolved platform config (URLs + decrypted base/id/ref). Returns null for classic tenants.
+        public PlatformConfig? DetectPlatform()
+        {
+            var host = client.BaseAddress?.Host ?? "";
+
+            try
+            {
+                var systemInfoResponse = client.GetAsync("/api/systeminfo").Result;
+                if (systemInfoResponse.IsSuccessStatusCode)
+                {
+                    var json = systemInfoResponse.Content.ReadAsStringAsync().Result;
+                    var systemInfo = json.ToObject<SystemInfoResponse>();
+                    return PlatformConfig.FromSystemInfo(systemInfo, host);
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Platform] Detection failed: {ex.Message}");
+            }
+
+            return null;
+        }
+
+        //Eptura One platform-token exchange: trades an SSO/IdP access token for a platform
+        //session token. Called on the tenant host.
+        //GET /MobileAPI/mobileservice.svc/login/ValidatePlatformToken, Authorization = "Bearer " + ssoAccessToken.
+        public JsonPlatFormToken? ValidatePlatformToken(string ssoAccessToken, string currentCulture = "en-US")
+        {
+            var url = $"/MobileAPI/mobileservice.svc/login/ValidatePlatformToken?currentCulture={Uri.EscapeDataString(currentCulture)}";
+
+            var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + ssoAccessToken);
+
+            var response = client.Send(request);
+            Console.WriteLine($"[Platform] ValidatePlatformToken HTTP response: {(int)response.StatusCode} {response.StatusCode}");
+            var json = response.Content.ReadAsStringAsync().Result;
+
+            return json.ToObject<JsonPlatFormToken>();
+        }
+
+        //Logs in using an SSO/IdP access token. For Eptura One ("platform") tenants this first
+        //exchanges the SSO token for a platform session token (ValidatePlatformToken), then logs in
+        //with it; for classic tenants the SSO token is used directly.
+        //Platform path: a "Bearer "-prefixed exchange on the tenant host, then the response's
+        //sessionToken used as the session GUID (the "accessToken" query param, via LogIn) and its
+        //token sent as the "Authorization: Bearer" header on every later call. Not yet confirmed
+        //live against a real tenant.
+        public (bool Success, string ErrorMessage) LogInWithSsoAccessToken(string ssoAccessToken)
+        {
+            var platform = DetectPlatform();
+            if (platform != null)
+            {
+                Console.WriteLine("[Platform] Eptura One (platform) tenant. This login path is experimental and has not been confirmed against a real account - please report back whether it worked.");
+                Console.WriteLine("[Platform] Exchanging the SSO token for a platform session token...");
+                try
+                {
+                    var platformToken = ValidatePlatformToken(ssoAccessToken);
+                    if (platformToken != null && platformToken.Success && !string.IsNullOrEmpty(platformToken.SessionToken))
+                    {
+                        //Match the app: sessionToken is the session GUID (LogIn puts it in the "accessToken"
+                        //query param) and token is the "Authorization: Bearer" header on subsequent calls.
+                        if (!string.IsNullOrEmpty(platformToken.Token))
+                        {
+                            client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", platformToken.Token);
+                        }
+                        return LogIn(platformToken.SessionToken);
+                    }
+                    Console.WriteLine("[Platform] ValidatePlatformToken did not return a session token; falling back to the raw SSO token.");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[Platform] ValidatePlatformToken failed: {ex.Message}. Falling back to the raw SSO token.");
+                }
+            }
+
+            return LogIn(ssoAccessToken);
+        }
+
+        public (bool Success, string ErrorMessage, SsoTokens? Tokens) SsoLogIn(
+            SsoConfig ssoConfig,
+            string? existingRefreshToken,
+            Func<string>? promptForAuthCode,
+            Action<string>? display = null,
+            CancellationToken cancellationToken = default)
+        {
+            var print = display ?? Console.WriteLine;
+
+            Console.WriteLine("[SSO] === Starting SSO Login ===");
+            Console.WriteLine($"[SSO] Config:\n{ssoConfig}");
+
+            var placeholder = SsoLogin.FindUnconfiguredPlaceholder(ssoConfig);
+            if (placeholder != null)
+            {
+                var message = $"This server's SSO is not fully configured (it returned the placeholder \"{placeholder}\"). Contact your Condeco administrator.";
+                Console.WriteLine($"[SSO] {message}");
+                return (false, message, null);
+            }
+
+            if (!string.IsNullOrEmpty(existingRefreshToken))
+            {
+                Console.WriteLine("[SSO] Attempting refresh token login...");
+                try
+                {
+                    var refreshedTokens = SsoLogin.RefreshAccessToken(client, ssoConfig, existingRefreshToken);
+                    Console.WriteLine("[SSO] Refresh token succeeded. Logging in with access token...");
+                    var (success, error) = LogInWithSsoAccessToken(refreshedTokens.AccessToken);
+                    if (success)
+                    {
+                        Console.WriteLine("[SSO] Login with refreshed token successful.");
+                        return (true, "", refreshedTokens);
+                    }
+                    Console.WriteLine($"[SSO] Login with refreshed token failed: {error}");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[SSO] Refresh token failed: {ex.Message}");
+                }
+            }
+
+            if (SsoLogin.SupportsDeviceCodeFlow(client, ssoConfig))
+            {
+                Console.WriteLine("[SSO] Device code flow is supported. Starting...");
+                try
+                {
+                    var tokens = SsoLogin.DeviceCodeLogin(client, ssoConfig, (verificationUri, userCode) =>
+                    {
+                        print("");
+                        print("To sign in, open the following URL in a browser:");
+                        print($"  {verificationUri}");
+                        print("");
+                        print($"And enter this code: {userCode}");
+                        print("");
+                        print("Waiting for authorization...");
+                    }, cancellationToken);
+
+                    Console.WriteLine("[SSO] Device code flow succeeded. Logging in with access token...");
+                    var (success, error) = LogInWithSsoAccessToken(tokens.AccessToken);
+                    if (success)
+                    {
+                        Console.WriteLine("[SSO] Login with device code token successful.");
+                        return (true, "", tokens);
+                    }
+                    Console.WriteLine($"[SSO] Login with device code token failed: {error}");
+                    return (false, $"SSO token obtained but login failed: {error}", tokens);
+                }
+                catch (OperationCanceledException)
+                {
+                    Console.WriteLine("[SSO] Device code flow cancelled.");
+                    return (false, "SSO login cancelled.", null);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[SSO] Device code flow failed: {ex.Message}");
+                    Console.WriteLine("[SSO] Falling through to manual paste flow...");
+                }
+            }
+            else
+            {
+                Console.WriteLine("[SSO] Device code flow not supported.");
+            }
+
+            Console.WriteLine("[SSO] Starting manual paste flow...");
+            //Use the app's registered redirect URI. The IdP only accepts redirect URIs registered for the
+            //client; the out-of-band URN is not one of them (it 400s with "Invalid redirect_uri"), whereas
+            //the app's custom scheme is. The token exchange below reuses this same value (OAuth requires it).
+            var redirectUri = SsoLogin.AppRedirectUri;
+            var authUrl = SsoLogin.BuildAuthorizationUrl(ssoConfig, redirectUri);
+
+            print("");
+            print("Open this URL in a browser to sign in:");
+            print($"  {authUrl}");
+            print("");
+            print("After signing in, your browser will try to open a 'com.condecosoftware.condeco://...' link");
+            print("and show an error - that is expected on desktop. Copy that whole URL from the address bar");
+            print("(or just the 'code' value from it) and paste it below.");
+            print("");
+
+            if (promptForAuthCode == null)
+            {
+                Console.WriteLine("[SSO] No auth code prompt callback provided. Cannot proceed with manual paste flow.");
+                return (false, "SSO requires interactive input but no prompt callback was provided.", null);
+            }
+
+            var pastedValue = promptForAuthCode();
+            var code = SsoLogin.ExtractAuthCode(pastedValue);
+            if (string.IsNullOrEmpty(code))
+            {
+                Console.WriteLine("[SSO] No authorization code provided.");
+                return (false, "No authorization code provided.", null);
+            }
+
+            Console.WriteLine($"[SSO] Authorization code received: {code[..Math.Min(20, code.Length)]}...");
+
+            try
+            {
+                var tokens = SsoLogin.ExchangeCodeForTokens(client, ssoConfig, code, redirectUri);
+                Console.WriteLine("[SSO] Code exchange succeeded. Logging in with access token...");
+                var (success, error) = LogIn(tokens.AccessToken);
+                if (success)
+                {
+                    Console.WriteLine("[SSO] Login with exchanged token successful.");
+                    return (true, "", tokens);
+                }
+                Console.WriteLine($"[SSO] Login with exchanged token failed: {error}");
+                return (false, $"SSO token obtained but login failed: {error}", tokens);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[SSO] Code exchange failed: {ex.Message}");
+                return (false, $"SSO code exchange failed: {ex.Message}", null);
+            }
+        }
+
+        public (bool Success, string ErrorMessage, SsoTokens? Tokens) RefreshSsoToken(SsoConfig ssoConfig, string refreshToken)
+        {
+            Console.WriteLine("[SSO] Attempting refresh token...");
+            try
+            {
+                var refreshedTokens = SsoLogin.RefreshAccessToken(client, ssoConfig, refreshToken);
+                Console.WriteLine("[SSO] Refresh succeeded. Logging in with new access token...");
+                var (success, error) = LogInWithSsoAccessToken(refreshedTokens.AccessToken);
+                if (success)
+                {
+                    Console.WriteLine("[SSO] Login with refreshed token successful.");
+                    return (true, "", refreshedTokens);
+                }
+                Console.WriteLine($"[SSO] Login with refreshed token failed: {error}");
+                return (false, error, refreshedTokens);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[SSO] Refresh failed: {ex.Message}");
+                return (false, $"Refresh failed: {ex.Message}", null);
             }
         }
 
@@ -136,11 +419,11 @@ namespace libCondeco
                             .DeskResults
                             .MasterData
                             .SelectMany(md => md.LocationsV2)
-                            .Where(location => location.Name == locationName)
+                            .Where(location => location.Name.Equals(locationName, StringComparison.OrdinalIgnoreCase))
                             .SelectMany(location => location.WSTypes)
-                            .Where(wsType => wsType.WSTypeName == workspaceTypeName)
+                            .Where(wsType => wsType.WSTypeName.Equals(workspaceTypeName, StringComparison.OrdinalIgnoreCase))
                             .SelectMany(ws => ws.Groups)
-                            .FirstOrDefault(grp => grp.Name == groupName) ?? throw new Exception($"Could not retrieve group. [{nameof(locationName)}: {locationName}] [{nameof(workspaceTypeName)}: {workspaceTypeName}] [{nameof(groupName)}: {locationName}]");
+                            .FirstOrDefault(grp => grp.Name.Equals(groupName, StringComparison.OrdinalIgnoreCase)) ?? throw new Exception($"Could not retrieve group. [{nameof(locationName)}: {locationName}] [{nameof(workspaceTypeName)}: {workspaceTypeName}] [{nameof(groupName)}: {groupName}]");
 
             return result;
         }
@@ -176,7 +459,7 @@ namespace libCondeco
 
         public LoginInformationsV2Response GetLoginInformation()
         {
-            var url = $"/MobileAPI/MobileService.svc/User/LoginInformationsV2?token={userIdLong}&currentDateTime={DateTime.Now:dd/MM/yyyy}&languageId=1&currentCulture=en-US";
+            var url = $"/MobileAPI/MobileService.svc/User/LoginInformationsV2?token={userIdLong}&currentDateTime={DateTime.Now.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture)}&languageId=1&currentCulture=en-US";
             var responseStr = client.GetStringAsync(url).Result;
 
             var result = LoginInformationsV2Response.FromServerResponse(responseStr);
@@ -190,17 +473,23 @@ namespace libCondeco
             ///MobileAPI/MobileService.svc/notification/unregister?token=&installationId=
         }
 
+        private static string StripHttpsPrefix(string url)
+        {
+            if (url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                return url["https://".Length..];
+            return url;
+        }
+
         public static string Encrypt(
                 string plaintext,
                 string url,
                 string version)
         {
-
-            var c02 = T_c0(url.Replace("https", "", StringComparison.OrdinalIgnoreCase), true);
+            var c02 = T_c0(StripHttpsPrefix(url), true);
             var c03 = T_c0(version, false);
 
-            var keyBytes = Encoding.UTF8.GetBytes(c02); // 32 bytes
-            var ivBytes = Encoding.UTF8.GetBytes(c03); // 16 bytes
+            var keyBytes = Encoding.UTF8.GetBytes(c02);
+            var ivBytes = Encoding.UTF8.GetBytes(c03);
 
             var result = AesEncryptToBase64(Encoding.UTF8.GetBytes(plaintext), keyBytes, ivBytes);
             return result;
@@ -212,9 +501,9 @@ namespace libCondeco
             var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(lower)); // NO_WRAP equivalent
             int targetLen = thirtyTwo ? 32 : 16;
             if (b64.Length < targetLen)
-                b64 = b64 + new string('0', targetLen - b64.Length);
+                b64 += new string('0', targetLen - b64.Length);
             if (b64.Length > targetLen)
-                b64 = b64.Substring(0, targetLen);
+                b64 = b64[..targetLen];
             return b64;
         }
 
@@ -227,7 +516,50 @@ namespace libCondeco
             aes.IV = iv;
             using var enc = aes.CreateEncryptor();
             var ct = enc.TransformFinalBlock(plaintext, 0, plaintext.Length);
-            return Convert.ToBase64String(ct);
+            return Convert.ToBase64String(ct) + "\n";
+        }
+
+        public static string Decrypt(
+        string ciphertextBase64,
+        string url,
+        string version)
+        {
+            var c02 = T_c0(StripHttpsPrefix(url), true);
+            var c03 = T_c0(version, false);
+
+            var keyBytes = Encoding.UTF8.GetBytes(c02); // 32 bytes
+            var ivBytes = Encoding.UTF8.GetBytes(c03); // 16 bytes
+
+            var plaintextBytes = AesDecryptFromBase64(ciphertextBase64, keyBytes, ivBytes);
+            return Encoding.UTF8.GetString(plaintextBytes);
+        }
+
+        private static byte[] AesDecryptFromBase64(string base64Ciphertext, byte[] key, byte[] iv)
+        {
+            using var aes = Aes.Create();
+            aes.Mode = CipherMode.CBC;
+            aes.Padding = PaddingMode.PKCS7;
+            aes.Key = key;
+            aes.IV = iv;
+
+            using var dec = aes.CreateDecryptor();
+            var ciphertextBytes = Convert.FromBase64String(base64Ciphertext);
+            return dec.TransformFinalBlock(ciphertextBytes, 0, ciphertextBytes.Length);
+        }
+
+        public static string LegacyTwoStepDecrypt(string base64Ciphertext)
+        {
+            var packageName = "com.condecosoftware.condeco";
+            var stage1Key = Encoding.UTF8.GetBytes((packageName + "00000")[..32]);
+            var stage1Iv = Encoding.UTF8.GetBytes(packageName[..16]);
+
+            var dynamicKey = AesDecryptFromBase64("Rv4nnT9Ni00prLokbhT/3m6PP6/kA1bjsoK4p9I8P2BH5BG/V+qDNodaRJhw4EbM", stage1Key, stage1Iv);
+            var dynamicIv = AesDecryptFromBase64("j2ElkxFAeqQzY9lJOhuWlCVncatpeS9EeMffvEg/Pik=", stage1Key, stage1Iv);
+
+            return Encoding.UTF8.GetString(AesDecryptFromBase64(
+                base64Ciphertext,
+                dynamicKey,
+                dynamicIv));
         }
 
         public string GetFullName()
@@ -361,10 +693,10 @@ namespace libCondeco
         {
             var countries = GetCountries();
 
-            var country = countries.FirstOrDefault(country => country.Name == countryName) ?? throw new Exception($"Could not find country: {countryName}");
-            var location = country.Locations.FirstOrDefault(location => location.Name == locationName) ?? throw new Exception($"Could not find location: {locationName}");
-            var group = location.Groups.FirstOrDefault(group => group.Name == groupName) ?? throw new Exception($"Could not find group: {groupName}");
-            var floor = group.Floors.FirstOrDefault(floor => floor.Name == floorName) ?? throw new Exception($"Could not find floor: {floorName}");
+            var country = countries.FirstOrDefault(country => country.Name.Equals(countryName, StringComparison.OrdinalIgnoreCase)) ?? throw new Exception($"Could not find country: {countryName}");
+            var location = country.Locations.FirstOrDefault(location => location.Name.Equals(locationName, StringComparison.OrdinalIgnoreCase)) ?? throw new Exception($"Could not find location: {locationName}");
+            var group = location.Groups.FirstOrDefault(group => group.Name.Equals(groupName, StringComparison.OrdinalIgnoreCase)) ?? throw new Exception($"Could not find group: {groupName}");
+            var floor = group.Floors.FirstOrDefault(floor => floor.Name.Equals(floorName, StringComparison.OrdinalIgnoreCase)) ?? throw new Exception($"Could not find floor: {floorName}");
 
             var floorPlan = GetFloorPlan(location.Id, group.Id, floor.Id);
 
@@ -407,9 +739,31 @@ namespace libCondeco
 
         public DateTime GetServerDateTimeUTC()
         {
-            var geoInfo = GetGeoInformation();
+            var response = client.GetAsync("/api/systeminfo").Result;
 
-            return geoInfo.CurrentTimeUTC;
+            DateTime result;
+
+            if (response.Headers.Date.HasValue)
+            {
+                result = response.Headers.Date.Value.UtcDateTime;
+            }
+            else
+            {
+                throw new Exception($"Server HTTP response did not contain a DateTime");
+            }
+
+            return result;
+        }
+
+        public DayOfWeek GetRolloverDay()
+        {
+            if (!loginSuccessful) throw new Exception($"Not yet logged in.");
+            if (loginInfo == null) throw new Exception($"{nameof(loginInfo)} not yet retrieved.");
+
+            // WeekStart is ISO-8601: 1=Monday .. 7=Sunday — the first day of the new booking week.
+            // Rollover happens the evening before, so subtract one day.
+            var weekStart = loginInfo.DeskResults.SystemSettings.WeekStart;
+            return (DayOfWeek)((weekStart % 7 + 6) % 7);
         }
 
         public DateTime GetBookingWindowStartDate()
@@ -423,16 +777,30 @@ namespace libCondeco
             if (loginInfo == null) throw new Exception($"{nameof(loginInfo)} not yet retrieved.");
 
             var groupSettings = GetGroupSettings(loginInfo.DeskResults.DefaultSettings.DefaultLocation, loginInfo.DeskResults.DefaultSettings.DefaultGroup);
-            var bookingWindowSizeDays = groupSettings.advancePeriodValue;
-            if (groupSettings.advancePeriodUnit == 1)
-            {
-                //I think this means that advancePeriodValue is in weeks
-                bookingWindowSizeDays *= 7;
-            }
 
-            var startOfWeek = DateTime.Now.Date.StartOfWeek(DayOfWeek.Sunday);
-            var result = startOfWeek.AddDays(bookingWindowSizeDays);
+            // WeekStart is the first day of the booking week (ISO-8601: 1=Mon .. 7=Sun)
+            var weekStart = (DayOfWeek)(loginInfo.DeskResults.SystemSettings.WeekStart % 7);
+
+            var periodDays = groupSettings.advancePeriodValue;
+            if (groupSettings.advancePeriodUnit == 1)
+                periodDays *= 7;
+
+            var weekBoundary = DateTime.Now.Date.StartOfWeek(weekStart);
+            var result = weekBoundary.AddDays(periodDays);
+
+            if (groupSettings.includeWeekend)
+                result = result.AddDays(-1);
+            else
+                result = result.AddDays(-3);
+
             return result;
+        }
+
+        public (DateTime StartDate, DateTime EndDate) GetBookingWindow()
+        {
+            var startDate = GetBookingWindowStartDate();
+            var endDate = GetBookingWindowEndDate();
+            return (startDate, endDate);
         }
 
         public GroupSettingsWithRestrictions GetGroupSettings(int locationId, int groupId)
@@ -445,7 +813,13 @@ namespace libCondeco
             return groupSettings;
         }
 
-        public (bool Success, BookingResponse BookingResponse) BookRoom(Room room, DateOnly date, BookFor? bookForUser)
+        public Task<HttpResponseMessage> SendBookingRequest(Room room, DateOnly date, BookFor? bookForUser)
+        {
+            var result = SendBookingRequest(room, [date], bookForUser);
+            return result;
+        }
+
+        public Task<HttpResponseMessage> SendBookingRequest(Room room, List<DateOnly> dates, BookFor? bookForUser, string? tag = null)
         {
             if (!loginSuccessful) throw new Exception($"Not yet logged in.");
             if (loginInfo == null) throw new Exception($"{nameof(loginInfo)} not yet retrieved.");
@@ -461,12 +835,30 @@ namespace libCondeco
                 userIdToBookFor = int.Parse(bookForUser.UserId);
             }
 
-            var url = $"/MobileAPI/DeskBookingService.svc/Book?accessToken={userIdLong}&userID={userIdToBookFor}&locationID={room.LocationId}&groupID={room.GroupId}&floorID={room.FloorId}&deskID={room.RoomId}&startDate={date:dd/MM/yyyy}|3";
+            var dateStr = dates
+                            .Select(date => $"{date.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture)}|3")
+                            .ToString(",");
+
+            var url = $"/MobileAPI/DeskBookingService.svc/Book?accessToken={userIdLong}&userID={userIdToBookFor}&locationID={room.LocationId}&groupID={room.GroupId}&floorID={room.FloorId}&deskID={room.RoomId}&startDate={dateStr}";
+
+            var request = new HttpRequestMessage(HttpMethod.Get, url);
+            if (tag != null)
+            {
+                request.Headers.Add("X-Booking-Tag", tag);
+            }
+
+            var result = client.SendAsync(request);
+            return result;
+        }
+
+        public (bool Success, BookingResponse BookingResponse) BookRoom(Room room, DateOnly date, BookFor? bookForUser)
+        {
+            var httpRequest = SendBookingRequest(room, date, bookForUser);
 
             string? bookingResponseStr;
             try
             {
-                bookingResponseStr = client.GetStringAsync(url).Result;
+                bookingResponseStr = httpRequest.Result.Content.ReadAsStringAsync().Result;
             }
             catch (Exception ex)
             {
@@ -477,7 +869,7 @@ namespace libCondeco
             var successful = false;
             try
             {
-                successful = BookingSuccessful(room.RoomId, date, bookForUser);
+                successful = BookingSuccessful(room, date, bookForUser);
             }
             catch (Exception ex)
             {
@@ -536,7 +928,11 @@ namespace libCondeco
             fromDate ??= DateOnly.FromDateTime(DateTime.Now.Date);
             toDate ??= fromDate;
 
-            var url = $"/MobileAPI/MobileService.svc/MyBookings/ListV2?sessionGuid={userIdLong}&languageId=1&deskStartDate={fromDate:dd/MM/yyyy}&deskEndDate={toDate:dd/MM/yyyy}&roomStartDate={DateTime.Now:dd/MM/yyyy}&timeZoneID={ianaTimezoneStr}&pageSize=100&pageIndex=0";
+            var deskStartDateStr = fromDate.Value.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture);
+            var deskEndDateStr = toDate.Value.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture);
+            var roomStartDateStr = DateTime.Now.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture);
+
+            var url = $"/MobileAPI/MobileService.svc/MyBookings/ListV2?sessionGuid={userIdLong}&languageId=1&deskStartDate={deskStartDateStr}&deskEndDate={deskEndDateStr}&roomStartDate={roomStartDateStr}&timeZoneID={ianaTimezoneStr}&pageSize=100&pageIndex=0";
 
             var listResultsStr = client.GetStringAsync(url).Result;
 
@@ -566,7 +962,7 @@ namespace libCondeco
             return result;
         }
 
-        public bool BookingSuccessful(int deskId, DateOnly bookedForDate, BookFor? bookingFor)
+        public bool BookingSuccessful(Room room, DateOnly bookedForDate, BookFor? bookingFor)
         {
             var bookings = GetUpcomingBookings(bookedForDate, bookedForDate);
             var userId = GetUserId();
@@ -581,24 +977,27 @@ namespace libCondeco
                                     return matchesDate;
 
                                 })
-                                .Where(booking => booking.DeskId == deskId)
+                                .Where(booking => booking.DeskId == room.RoomId)
                                 .Where(booking =>
                                 {
-                                    var matchesUser = true;
+                                    bool matchesUser;
 
                                     if (bookingFor?.IsExternal == "1")
                                     {
-                                        matchesUser &= booking.BookedForFullName == $"{bookingFor.FirstName} {bookingFor.LastName}";
+                                        matchesUser = booking.BookedForFullName == $"{bookingFor.FirstName} {bookingFor.LastName}";
                                     }
                                     else
                                     {
                                         if (string.IsNullOrEmpty(bookingFor?.UserId))
                                         {
-                                            matchesUser &= true;
+                                            matchesUser = true;
                                         }
                                         else
                                         {
-                                            matchesUser &= "" + booking.BookedForUserId == bookingFor.UserId;
+                                            var userIdMatch = "" + booking.BookedForUserId == bookingFor.UserId;
+                                            var fullNameMatch = booking.BookedForFullName == $"{bookingFor.FirstName} {bookingFor.LastName}";
+
+                                            matchesUser = userIdMatch || fullNameMatch;
                                         }
                                     }
 
@@ -635,7 +1034,7 @@ namespace libCondeco
 
             var postResponse = client.PostAsync($"/MobileAPI/MobileService.svc/User/SendMagicLink", postContent).Result;
             postResponse.EnsureSuccessStatusCode();
-            var postResponseStr = postResponse.Content.ReadAsStringAsync().Result;
+            _ = postResponse.Content.ReadAsStringAsync().Result;
 
             //use the response for /MobileAPI/MobileService.svc/User/LoginWithMagicLink
         }

@@ -1,14 +1,17 @@
-﻿using HtmlAgilityPack;
-using libCondeco.Extensions;
+﻿using libCondeco.Extensions;
 using libCondeco.Model.Bookings;
 using libCondeco.Model.Common;
 using libCondeco.Model.People;
 using libCondeco.Model.Space;
 using libCondeco.Model.Web;
 using libCondeco.Model.Web.Responses;
+using libCondeco.Web;
 using Newtonsoft.Json.Linq;
+using System.Globalization;
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.RateLimiting;
 using System.Web;
 
 namespace libCondeco
@@ -19,6 +22,15 @@ namespace libCondeco
         readonly HttpClient client;
         bool loginSuccessful = false;
 
+        //GetGridSettings returns 403 if called too frequently. This limiter is to prevent that.
+        readonly FixedWindowRateLimiter gridSettingsLimiter = new(new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 1,
+            Window = TimeSpan.FromSeconds(1),
+            QueueLimit = int.MaxValue,
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst
+        });
+
         public string BaseUrl { get; }
 
         //Session-related info
@@ -27,43 +39,46 @@ namespace libCondeco
         string userFullName = string.Empty;
         AppSettingResponse? AppSettings;     //app settings as provided by web server
 
-        public CondecoWeb(string baseUrl)
+        //Stored so the ReAuthHandler can re-authenticate on a 401 without going back to the caller.
+        string? username;
+        string? password;
+        string? eliteSessionToken;
+
+        public CondecoWeb(IHttpClientFactory httpClientFactory, string baseUrl)
         {
+            baseUrl = baseUrl.NormalizeBaseUrl();
+
             clientHandler = new HttpClientHandler
             {
                 CookieContainer = new CookieContainer()
             };
 
-            client = new HttpClient(clientHandler)
-            {
-                BaseAddress = new Uri(baseUrl),
-                Timeout = TimeSpan.FromSeconds(30)
-            };
+            client = httpClientFactory.CreateClient(clientHandler, ReAuthenticate);
+            client.BaseAddress = new Uri(baseUrl);
+            client.Timeout = TimeSpan.FromMinutes(15);
+
             BaseUrl = baseUrl;
         }
 
         public (bool Success, string ErrorMessage) LogIn(string username, string password)
         {
+            //remember the credentials so the ReAuthHandler can silently re-login on a 401
+            this.username = username;
+            this.password = password;
+
             try
             {
-                //open the login page, to get the ASP.NET session vars
+                //get the login page to obtain ASP.NET anti-forgery tokens
                 var loginInitialHtml = client.GetStringAsync("/login/login.aspx").Result;
-                var doc = new HtmlDocument();
-                doc.LoadHtml(loginInitialHtml);
 
-                //read the ASP.NET session vars from the HTML
-                var viewState = doc.DocumentNode.SelectSingleNode($"//input[@name='__VIEWSTATE']").GetAttributeValue("value", "");
-                var viewStateGenerator = doc.DocumentNode.SelectSingleNode($"//input[@name='__VIEWSTATEGENERATOR']").GetAttributeValue("value", "");
-                var eventValidation = doc.DocumentNode.SelectSingleNode($"//input[@name='__EVENTVALIDATION']").GetAttributeValue("value", "");
+                var viewState = GetHiddenInputValue(loginInitialHtml, "__VIEWSTATE");
+                var viewStateGenerator = GetHiddenInputValue(loginInitialHtml, "__VIEWSTATEGENERATOR");
+                var eventValidation = GetHiddenInputValue(loginInitialHtml, "__EVENTVALIDATION");
 
-                //login into condeco
                 var loginContent = new FormUrlEncodedContent([
-                    new KeyValuePair<string, string>("__EVENTTARGET", ""),
-                    new KeyValuePair<string, string>("__EVENTARGUMENT", ""),
                     new KeyValuePair<string, string>("__VIEWSTATE", viewState),
                     new KeyValuePair<string, string>("__VIEWSTATEGENERATOR", viewStateGenerator),
                     new KeyValuePair<string, string>("__EVENTVALIDATION", eventValidation),
-
                     new KeyValuePair<string, string>("txtUserName", username),
                     new KeyValuePair<string, string>("txtPassword", password),
                     //new KeyValuePair<string, string>("chkRememberMe", "on"),
@@ -71,43 +86,26 @@ namespace libCondeco
                 ]);
 
                 var loginResponse = client.PostAsync("/login/login.aspx", loginContent).Result;
-                var loginResponseStr = loginResponse.Content.ReadAsStringAsync().Result;
 
                 if (!loginResponse.IsSuccessStatusCode)
                 {
                     return (false, $"Could not log in: {loginResponse}");
                 }
 
-                //retrieve the UserId from the html
-                userId = loginResponseStr.Split("var int_userID = ", StringSplitOptions.None).Last().Split(";", StringSplitOptions.None).First();
-                if (userId == null)
-                {
-                    return (false, $"Could not extract UserId from HTML");
-                }
-
-                userFullName = loginResponseStr.Split("var userFullName = '", StringSplitOptions.None).Last().Split("';", StringSplitOptions.None).First();
-
-                //retrieve the userIdLong from the cookie
                 userIdLong = clientHandler.CookieContainer.GetCookies(new Uri(BaseUrl))?["CONDECO"]?.Value.Split("=").Last();
                 if (userIdLong == null)
                 {
-                    return (false, $"CONDECO cookie was not retrieved.");
+                    return (false, $"Log in details not found. Check your username and password.");
                 }
 
-                //get a token for logging into the Enterprise
+                //get a token for logging into EnterpriseLite
                 var entLoginResponseStr = client.GetStringAsync("/EnterpriseLiteLogin.aspx").Result;
-                doc.LoadHtml(entLoginResponseStr);
-                var token = doc.DocumentNode.SelectSingleNode($"//input[@name='token']").GetAttributeValue("value", "");
+                var token = GetHiddenInputValue(entLoginResponseStr, "token");
 
-                //authenticate into Enterprise
                 var authContent = new FormUrlEncodedContent([
                     new KeyValuePair<string, string>("token", token)
                     ]);
 
-                //this results in the 'EliteSession' cookie being retrieved.
-                //It's also possible to retrieve the EliteSession token using:
-                //POST to /ServiceCall.aspx/GetJsonToken
-                //GET to  /EnterpriseLite/api/User/GetUserSessionInfo
                 var authResponse = client.PostAsync("/enterpriselite/auth", authContent).Result;
 
                 if (!authResponse.IsSuccessStatusCode)
@@ -115,20 +113,27 @@ namespace libCondeco
                     return (false, $"Could not authenticate: {authResponse}");
                 }
 
-                var eliteSessionToken = clientHandler.CookieContainer.GetCookies(new Uri(BaseUrl))?["EliteSession"]?.Value;
+                eliteSessionToken = clientHandler.CookieContainer.GetCookies(new Uri(BaseUrl))?["EliteSession"]?.Value;
 
                 if (eliteSessionToken == null)
                 {
                     return (false, $"EliteSession cookie was not retrieved.");
                 }
 
-                //use the eliteSessionToken for future requests
                 client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", eliteSessionToken);
 
-                //collect the App Settings
+                //get user info and app settings from the API instead of parsing JavaScript
+                var sessionInfoBase64 = client.GetStringAsync("/EnterpriseLite/api/User/GetUserSessionInfo").Result;
+                var sessionInfoJson = Encoding.UTF8.GetString(Convert.FromBase64String(sessionInfoBase64.Trim('"')));
+                var sessionInfo = JObject.Parse(sessionInfoJson);
+                userId = sessionInfo["userId"]?.ToString();
+
+                var firstName = sessionInfo["firstName"]?.ToString() ?? "";
+                var lastName = sessionInfo["lastName"]?.ToString() ?? "";
+                userFullName = $"{firstName} {lastName}".Trim();
+
                 var appSettingsJson = client.GetStringAsync($"/EnterpriseLite/api/Booking/GetAppSetting?accessToken={userIdLong}").Result;
                 AppSettings = AppSettingResponse.FromServerResponse(appSettingsJson);
-
 
                 loginSuccessful = true;
                 return (true, string.Empty);
@@ -144,9 +149,37 @@ namespace libCondeco
             throw new NotSupportedException($"{nameof(CondecoWeb)} does not support logging in using a token. Instead, try using: --api mobile");
         }
 
+        //Invoked by the ReAuthHandler when a request comes back 401. Re-runs the full sign-in with the
+        //stored credentials and returns the fresh EliteSession bearer (or null if it can't). Runs
+        //single-flight inside the handler, so it won't race with itself.
+        string? ReAuthenticate()
+        {
+            if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(password))
+            {
+                return null;
+            }
+
+            Console.WriteLine($"{DateTime.Now}  Session expired (401). Re-authenticating...");
+            var (success, errorMessage) = LogIn(username, password);
+            if (success)
+            {
+                Console.WriteLine($"{DateTime.Now}  Re-authentication succeeded.");
+                return eliteSessionToken;
+            }
+
+            Console.WriteLine($"{DateTime.Now}  Re-authentication failed: {errorMessage}");
+            return null;
+        }
+
         public string GetFullName()
         {
             return userFullName;
+        }
+
+        static string GetHiddenInputValue(string html, string name)
+        {
+            var match = Regex.Match(html, $@"name=['""]{ Regex.Escape(name)}['""][^>]*value=['""]([^'""]*)['""]");
+            return match.Success ? match.Groups[1].Value : throw new Exception($"Could not find hidden input '{name}' in HTML");
         }
 
         //Book for current user
@@ -158,14 +191,23 @@ namespace libCondeco
             return result;
         }
 
-        public (bool Success, BookingResponse BookingResponse) BookRoom(Room room, DateOnly date, BookFor? bookForUser)
+        public Task<HttpResponseMessage> SendBookingRequest(Room room, DateOnly date, BookFor? bookForUser)
+        {
+            var result = SendBookingRequest(room, [date], bookForUser);
+            return result;
+        }
+
+        public Task<HttpResponseMessage> SendBookingRequest(Room room, List<DateOnly> dates, BookFor? bookForUser, string? tag = null)
         {
             if (!loginSuccessful) throw new Exception($"Not yet logged in.");
 
             bookForUser ??= BookFor.CurrentUser();
             var bookForUserStr = bookForUser.ToGeneralFormString();
 
-            var dateStr = date.ToString("%d/%M/yyyy");  //todo: Maybe retrieve this format from GetFilteredGridSettings -> RoomSettings -> ShortDateFormat
+            var dateStr = dates
+                            .Select(date => date.ToString("d/M/yyyy", CultureInfo.InvariantCulture))           //todo: Maybe retrieve this format from GetFilteredGridSettings -> RoomSettings -> ShortDateFormat
+                            .Select(date => $"{date}_0;{date}_1;")
+                            .ToString("");
 
             var postStr = $$"""
                 {
@@ -173,7 +215,7 @@ namespace libCondeco
                     "BookingSource": "1",
                     "countryID": "{{room.CountryId}}",
                     "CultureCode": "en-GB",
-                    "datesRequested": "{{dateStr}}_0;{{dateStr}}_1;",
+                    "datesRequested": "{{dateStr}}",
                     "generalForm": "{{bookForUserStr}}",
                     "groupID": "{{room.GroupId}}",
                     "IsNextDayBookingDeleted": false,
@@ -187,12 +229,28 @@ namespace libCondeco
                 }
                 """;
 
-            var content = new StringContent(postStr, Encoding.UTF8, "application/json");
-            string? bookingResponseStr = null;
+            var post = new HttpRequestMessage(HttpMethod.Post, "/webapi/BookingService/SaveDeskBooking")
+            {
+                Content = new StringContent(postStr, Encoding.UTF8, "application/json")
+            };
 
+            if (tag != null)
+            {
+                post.Headers.Add("X-Booking-Tag", tag);
+            }
+
+            var result = client.SendAsync(post);
+            return result;
+        }
+
+        public (bool Success, BookingResponse BookingResponse) BookRoom(Room room, DateOnly date, BookFor? bookForUser)
+        {
+            var httpRequest = SendBookingRequest(room, date, bookForUser);
+
+            string? bookingResponseStr;
             try
             {
-                var bookingResponse = client.PostAsync("/webapi/BookingService/SaveDeskBooking", content).Result;
+                var bookingResponse = httpRequest.Result;
                 bookingResponseStr = bookingResponse.Content.ReadAsStringAsync().Result;
 
                 bookingResponseStr = bookingResponseStr
@@ -210,13 +268,10 @@ namespace libCondeco
             //The booking response is not reliable. It sometimes says that the booking was successful, when it wasn't.
             //Let's get positive confirmation.
 
-            var resourceTypeId = AppSettings?.WorkspaceTypes.FirstOrDefault(wt => wt.Id == room.WSTypeId)?.ResourceId
-                                    ?? throw new Exception($"Cannot look up the ResourceId for WorkstationTypeId: {room.WSTypeId}");
-
             var successful = false;
             try
             {
-                successful = BookingSuccessful(room.CountryId, room.LocationId, room.GroupId, room.FloorId, room.WSTypeId, resourceTypeId, room.RoomId, date, bookForUser);
+                successful = BookingSuccessful(room, date, bookForUser);
             }
             catch (Exception ex)
             {
@@ -373,9 +428,16 @@ namespace libCondeco
         {
             if (!loginSuccessful) throw new Exception($"Not yet logged in.");
 
+            gridSettingsLimiter.AcquireAsync().AsTask().Wait();
+
             var postContent = new StringContent($@"{{UserId: {userId}, UserLongId: ""{userIdLong}"", ResourceType: {resourceTypeId}}}", Encoding.UTF8, "application/json");
 
             var postResponse = client.PostAsync("/webapi/BookingGrid/GetGridSettings", postContent).Result;
+
+            if (postResponse.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+            {
+                throw new SessionExpiredException($"Server returned {(int)postResponse.StatusCode}: {postResponse.ReasonPhrase}");
+            }
 
             if (!postResponse.IsSuccessStatusCode)
             {
@@ -383,6 +445,13 @@ namespace libCondeco
             }
 
             var postResponseStr = postResponse.Content.ReadAsStringAsync().Result;
+
+            if (Regex.IsMatch(postResponseStr, @"""ResponseCode""\s*:\s*403"))
+            {
+                Console.WriteLine($"{DateTime.Now}  GetGridSettings returned ResponseCode 403 (ResourceType {resourceTypeId}).");
+                return null;
+            }
+
             postResponseStr = JToken.Parse(postResponseStr).ToString();
 
             var result = GridResponse.FromServerResponse(postResponseStr);
@@ -447,6 +516,11 @@ namespace libCondeco
 
             var postResponse = client.PostAsync("/webapi/BookingGrid/GetFilteredGridSettings", postContent).Result;
 
+            if (postResponse.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+            {
+                throw new SessionExpiredException($"Server returned {(int)postResponse.StatusCode}: {postResponse.ReasonPhrase}");
+            }
+
             if (!postResponse.IsSuccessStatusCode)
             {
                 throw new Exception($"Server returned {(int)postResponse.StatusCode}: {postResponse.ReasonPhrase}");
@@ -492,43 +566,24 @@ namespace libCondeco
             return result;
         }
 
-        public bool BookingSuccessful(int countryId, int locationId, int groupId, int floorId, int workspaceTypeId, int resourceTypeId, int roomId, DateOnly bookedForDate, BookFor bookingFor)
+        public bool BookingSuccessful(Room room, DateOnly bookedForDate, BookFor? bookingFor)
         {
-            var bookings = GetBookings(countryId, locationId, groupId, floorId, workspaceTypeId, resourceTypeId, bookedForDate.ToDateTime(TimeOnly.MinValue));
+            var bookings = GetUpcomingBookings(bookedForDate, bookedForDate);
 
             var successful = bookings
-                                .Meetings
-                                .Where(booking =>
+                                .Where(b => b.DeskId == room.RoomId)
+                                .Where(b =>
                                 {
-                                    var startDate = DateOnly.FromDateTime(booking.Start);
-                                    var endDateTime = DateOnly.FromDateTime(booking.End);
-
-                                    var matchesDate = bookedForDate > startDate && bookedForDate <= endDateTime;
-                                    return matchesDate;
-
+                                    var bookingDate = DateOnly.FromDateTime(b.BookingStartDate);
+                                    return bookingDate == bookedForDate;
                                 })
-                                .Where(booking => booking.RoomId == roomId)
-                                .Where(booking =>
+                                .Where(b =>
                                 {
-                                    var matchesUser = true;
+                                    if (bookingFor == null || string.IsNullOrEmpty(bookingFor.UserId))
+                                        return b.BookedForSelf;
 
-                                    if (bookingFor.IsExternal == "1")
-                                    {
-                                        matchesUser &= booking.AdditionalInfo.FullName == $"{bookingFor.FirstName} {bookingFor.LastName}";
-                                    }
-                                    else
-                                    {
-                                        if (bookingFor.UserId == "")
-                                        {
-                                            matchesUser &= "" + booking.AdditionalInfo.BookingOwnerUserID == userId;
-                                        }
-                                        else
-                                        {
-                                            matchesUser &= "" + booking.AdditionalInfo.BookingOwnerUserID == bookingFor.UserId;
-                                        }
-                                    }
-
-                                    return matchesUser;
+                                    var expectedName = $"{bookingFor.FirstName} {bookingFor.LastName}";
+                                    return b.BookedForFullName == expectedName;
                                 })
                                 .Any();
 
@@ -670,10 +725,18 @@ namespace libCondeco
             var ianaTimezoneStr = TimeZoneConverter.TZConvert.WindowsToIana(TimeZoneInfo.Local.Id);
 
             GetJson(client, $"/api/systeminfo", Path.Combine(outputFolder, "systeminfo.json"));
-            GetJson(client, $"/MobileAPI/MobileService.svc/User/LoginInformationsV2?token={userIdLong}&currentDateTime={DateTime.Now:dd/MM/yyyy}&languageId=1&currentCulture=en-US", Path.Combine(outputFolder, "LoginInformationsV2.json"));
+
+            // Legacy fallback for /api/systeminfo (servers that return 404). Contains encrypted auth config (forms vs SSO, OAuth settings).
+            GetJson(client, $"/MobileAPI/DeskBookingService.svc/Configuration/GetGlobalSettings", Path.Combine(outputFolder, "GetGlobalSettings.json"));
+
+            DecryptJsonFile(
+                Path.Combine(outputFolder, "GetGlobalSettings.json"),
+                Path.Combine(outputFolder, "GetGlobalSettings-dec.json"));
+
+            GetJson(client, $"/MobileAPI/MobileService.svc/User/LoginInformationsV2?token={userIdLong}&currentDateTime={DateTime.Now.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture)}&languageId=1&currentCulture=en-US", Path.Combine(outputFolder, "LoginInformationsV2.json"));
             GetJson(client, $"/MobileAPI/MobileService.svc/GetAllRoles?userlongId={userIdLong}&cultureCode=en-US", Path.Combine(outputFolder, "GetAllRoles.json"));
-            GetJson(client, $"/MobileAPI/DeskBookingService.svc/GetAttendanceRecord?accessToken={userIdLong}&startDate={DateTime.Now:dd/MM/yyyy}&endDate={DateTime.Now.AddDays(35):dd/MM/yyyy}&UserId=-1", Path.Combine(outputFolder, "GetAttendanceRecord.json"));
-            GetJson(client, $"/MobileAPI/MobileService.svc/MyBookings/ListV2?sessionGuid={userIdLong}&languageId=1&deskStartDate={DateTime.Now.AddMonths(-1):dd/MM/yyyy}&deskEndDate={DateTime.Now.AddDays(35):dd/MM/yyyy}&roomStartDate={DateTime.Now}&timeZoneID={ianaTimezoneStr}&pageSize=100&pageIndex=0", Path.Combine(outputFolder, "MyBookings_ListV2.json"));
+            GetJson(client, $"/MobileAPI/DeskBookingService.svc/GetAttendanceRecord?accessToken={userIdLong}&startDate={DateTime.Now.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture)}&endDate={DateTime.Now.AddDays(35).ToString("dd/MM/yyyy", CultureInfo.InvariantCulture)}&UserId=-1", Path.Combine(outputFolder, "GetAttendanceRecord.json"));
+            GetJson(client, $"/MobileAPI/MobileService.svc/MyBookings/ListV2?sessionGuid={userIdLong}&languageId=1&deskStartDate={DateTime.Now.AddMonths(-1).ToString("dd/MM/yyyy", CultureInfo.InvariantCulture)}&deskEndDate={DateTime.Now.AddDays(35).ToString("dd/MM/yyyy", CultureInfo.InvariantCulture)}&roomStartDate={DateTime.Now}&timeZoneID={ianaTimezoneStr}&pageSize=100&pageIndex=0", Path.Combine(outputFolder, "MyBookings_ListV2.json"));
             GetJson(client, $"/MobileAPI/MobileService.svc/team/GetMyTeams?userlongId={userIdLong}", Path.Combine(outputFolder, "GetMyTeams.json"));
 
             GetJson(client, $"/EnterpriseLite/api/Booking/GetAppSetting?accessToken={userIdLong}", Path.Combine(outputFolder, "GetAppSetting.json"));
@@ -789,6 +852,30 @@ namespace libCondeco
             Console.WriteLine($"Wrote to folder: {outputFolder}");
         }
 
+        public static void DecryptJsonFile(string encryptedFilename, string outputFilename)
+        {
+            try
+            {
+                var obj = JObject.Parse(File.ReadAllText(encryptedFilename));
+
+                foreach (var prop in obj.Properties().ToList())
+                {
+                    if (prop.Value.Type != JTokenType.String) continue;
+                    try
+                    {
+                        obj[prop.Name] = CondecoMobile.LegacyTwoStepDecrypt(prop.Value.ToString());
+                    }
+                    catch { }
+                }
+
+                File.WriteAllText(outputFilename, obj.ToString());
+            }
+            catch (Exception ex)
+            {
+                File.WriteAllText(outputFilename, $"Decryption failed: {ex.Message}");
+            }
+        }
+
         public static void GetJson(HttpClient client, string url, string saveToFilename)
         {
             Console.WriteLine($"Retrieving: {url}");
@@ -826,38 +913,78 @@ namespace libCondeco
             File.WriteAllText(saveToFilename, str);
         }
 
-        public DateTime GetBookingWindowStartDate()
+        public DateTime GetServerDateTimeUTC()
         {
-            if (!loginSuccessful) throw new Exception($"Not yet logged in.");
+            var response = client.GetAsync("/api/systeminfo").Result;
 
-            var result = AppSettings?
-                            .WorkspaceTypes
-                            .Select(wt => wt.ResourceId)
-                            .Distinct()
-                            .Select(GetGrid)
-                            .Select(grid => grid?.Settings.DeskSettings.StartDate ?? DateTime.Now.Date)
-                            .Where(date => date > DateTime.MinValue)
-                            .OrderBy(date => date)
-                            .FirstOrDefault() ?? DateTime.Now.Date;
+            DateTime result;
+
+            if (response.Headers.Date.HasValue)
+            {
+                result = response.Headers.Date.Value.UtcDateTime;
+            }
+            else
+            {
+                throw new Exception($"Server HTTP response did not contain a DateTime");
+            }
 
             return result;
         }
 
-        public DateTime GetBookingWindowEndDate()
+        List<DeskSettings> FetchAllDeskSettings()
+        {
+            return AppSettings?
+                        .WorkspaceTypes
+                        .Select(wt => wt.ResourceId)
+                        .Distinct()
+                        .Select(GetGrid)
+                        .Select(grid => grid?.Settings?.DeskSettings)
+                        .Where(ds => ds != null)
+                        .Cast<DeskSettings>()
+                        .ToList()
+                   ?? [];
+        }
+
+        public DayOfWeek GetRolloverDay()
         {
             if (!loginSuccessful) throw new Exception($"Not yet logged in.");
 
-            var result = AppSettings?
-                            .WorkspaceTypes
-                            .Select(wt => wt.ResourceId)
-                            .Distinct()
-                            .Select(GetGrid)
-                            .Select(grid => grid?.Settings.DeskSettings.EndDate ?? DateTime.Now.Date)
-                            .Where(date => date > DateTime.MinValue)
-                            .OrderByDescending(date => date)
-                            .FirstOrDefault() ?? DateTime.Now.Date;
+            var ds = FetchAllDeskSettings().FirstOrDefault()
+                     ?? throw new Exception("No desk settings available.");
+            int daysToAdd = ds.IncludeWeekends ? 1 : 2;
+            return ds.EndDate.AddDays(daysToAdd).DayOfWeek;
+        }
 
-            return result;
+        public DateTime GetBookingWindowStartDate()
+        {
+            return GetBookingWindow().StartDate;
+        }
+
+        public DateTime GetBookingWindowEndDate()
+        {
+            return GetBookingWindow().EndDate;
+        }
+
+        public (DateTime StartDate, DateTime EndDate) GetBookingWindow()
+        {
+            if (!loginSuccessful) throw new Exception($"Not yet logged in.");
+
+            var settings = FetchAllDeskSettings();
+            if (settings.Count == 0) throw new Exception("No desk settings available.");
+
+            var startDate = settings
+                        .Select(ds => ds.StartDate)
+                        .Where(date => date > DateTime.MinValue)
+                        .OrderBy(date => date)
+                        .FirstOrDefault(DateTime.Now.Date);
+
+            var endDate = settings
+                        .Select(ds => ds.EndDate)
+                        .Where(date => date > DateTime.MinValue)
+                        .OrderByDescending(date => date)
+                        .FirstOrDefault(DateTime.Now.Date);
+
+            return (startDate, endDate);
         }
         public void LogOut()
         {

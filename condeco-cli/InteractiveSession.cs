@@ -1,10 +1,14 @@
 ﻿using condeco_cli.CLI;
 using condeco_cli.Config;
 using condeco_cli.Model;
+using condeco_cli.Scheduling;
+using condeco_cli.Updating;
 using libCondeco;
+using libCondeco.EpturaOne;
 using libCondeco.Extensions;
 using libCondeco.Model.People;
 using libCondeco.Model.Space;
+using libCondeco.Web;
 using Spectre.Console;
 using System;
 using System.Collections.Generic;
@@ -20,11 +24,13 @@ namespace condeco_cli
     {
         private readonly BaseOptions options;
         private readonly CondecoCliConfig config;
+        private readonly IHttpClientFactory httpClientFactory;
 
-        public InteractiveSession(BaseOptions options, CondecoCliConfig config)
+        public InteractiveSession(BaseOptions options, CondecoCliConfig config, IHttpClientFactory httpClientFactory)
         {
             this.options = options;
             this.config = config;
+            this.httpClientFactory = httpClientFactory;
         }
 
         void CollectBaseUrl()
@@ -32,6 +38,9 @@ namespace condeco_cli
             while (true)
             {
                 Collect(ref config.Account.BaseUrl, "Please enter the url of your Condeco service (example: https://acme.condecosoftware.com): ");
+
+                //Accept bare hostnames (e.g. "acme.condecosoftware.com") by defaulting to https://.
+                config.Account.BaseUrl = config.Account.BaseUrl.NormalizeBaseUrl();
 
                 if (Uri.TryCreate(config.Account.BaseUrl, UriKind.Absolute, out var _))
                 {
@@ -42,33 +51,68 @@ namespace condeco_cli
                 {
                    AnsiConsole.MarkupLine("[red]The URL entered is not valid. Please try again.[/]\n");
                 }
-            } 
+            }
         }
+
+        SsoConfig? detectedSsoConfig;
 
         void CollectCreds()
         {
             if (options.API == EnumAPI.web)
             {
                 CollectUsernameAndPassword();
+                return;
+            }
+
+            detectedSsoConfig = null;
+            PlatformConfig? detectedPlatform = null;
+            var diagnosticOutput = new StringWriter();
+            AnsiConsole
+                .Status()
+                .AutoRefresh(true)
+                .Spinner(Spinner.Known.Default)
+                .Start("[yellow]Detecting server authentication type...[/]", ctx =>
+                {
+                    var originalOut = Console.Out;
+                    Console.SetOut(diagnosticOutput);
+                    try
+                    {
+                        var mobile = new CondecoMobile(httpClientFactory, config.Account.BaseUrl);
+                        detectedSsoConfig = mobile.DetectSso();
+                        detectedPlatform = mobile.DetectPlatform();
+                    }
+                    catch (Exception ex)
+                    {
+                        diagnosticOutput.WriteLine($"[SSO] Detection failed: {ex.Message}");
+                    }
+                    finally
+                    {
+                        Console.SetOut(originalOut);
+                    }
+                });
+
+            if (detectedPlatform != null)
+            {
+                AnsiConsole.MarkupLine("[lime]This tenant is on the Eptura One platform.[/]");
+                AnsiConsole.MarkupLine("[yellow]Eptura One support is experimental and has not yet been verified against a real account.[/]");
+                AnsiConsole.MarkupLine("[yellow]Detailed diagnostics (lines starting with \"Platform\") will be printed during sign-in - please share them if you report whether it worked.[/]");
+                AnsiConsole.MarkupLine($"  Ping URL: {Markup.Escape(detectedPlatform.PingUrl)}");
+                AnsiConsole.MarkupLine($"  Auth URL: {Markup.Escape(detectedPlatform.AuthUrl)}");
+                if (!string.IsNullOrEmpty(detectedPlatform.BaseUrl))
+                {
+                    AnsiConsole.MarkupLine($"  Base URL: {Markup.Escape(detectedPlatform.BaseUrl)}");
+                }
+                AnsiConsole.MarkupLine("");
+            }
+
+            if (detectedSsoConfig != null)
+            {
+                //SSO is the only supported method on an SSO server; the sign-in itself happens at login time.
+                AnsiConsole.MarkupLine("[yellow]This server uses SSO authentication.[/]");
             }
             else
             {
-                var usernameAndPasswordStr = "Username and password";
-                var tokenStr = "Token";
-
-                var loginType = AnsiConsole.Prompt(new SelectionPrompt<string>()
-                                                        .Title("Log in using: ")
-                                                        .AddChoices([usernameAndPasswordStr, tokenStr]));
-
-                if (loginType == usernameAndPasswordStr)
-                {
-                    CollectUsernameAndPassword();
-                }
-                else if (loginType == tokenStr)
-                {
-                    Collect(ref config.Account.Token, "Please enter token: ");
-                    config.Save();
-                }
+                CollectUsernameAndPassword();
             }
         }
 
@@ -110,7 +154,9 @@ namespace condeco_cli
 
         static Booking PromptForBookingDetails(ICondeco condeco, Booking? edit)
         {
-            var promptIfRequired = new Func<List<string>, string, string>((Items, Prompt) =>
+            const string currentSuffix = " (current)";
+
+            var promptIfRequired = new Func<List<string>, string, string?, string>((Items, Prompt, currentValue) =>
             {
                 string selectedValue;
                 if (Items.Count == 1)
@@ -119,9 +165,16 @@ namespace condeco_cli
                 }
                 else
                 {
+                    var choices = Items.ToList();
+                    if (currentValue != null && choices.Remove(currentValue))
+                        choices.Insert(0, currentValue + currentSuffix);
+
                     selectedValue = AnsiConsole.Prompt(new SelectionPrompt<string>()
                                                                 .Title(Prompt)
-                                                                .AddChoices(Items));
+                                                                .AddChoices(choices));
+
+                    if (selectedValue.EndsWith(currentSuffix))
+                        selectedValue = selectedValue[..^currentSuffix.Length];
                 }
 
                 return selectedValue;
@@ -136,7 +189,7 @@ namespace condeco_cli
                                 .ToList();
 
 
-            var selectedCountryName = promptIfRequired(countryNames, "Country: ");
+            var selectedCountryName = promptIfRequired(countryNames, "Country: ", edit?.Country);
 
 
 
@@ -156,7 +209,7 @@ namespace condeco_cli
                                 .OrderBy(name => name)
                                 .ToList();
 
-            var selectedLocation = promptIfRequired(locationNames, "Location: ");
+            var selectedLocation = promptIfRequired(locationNames, "Location: ", edit?.Location);
 
             breadcrumbs += $" >> {selectedLocation}";
 
@@ -172,7 +225,7 @@ namespace condeco_cli
                                 .OrderBy(name => name)
                                 .ToList();
 
-            var selectedGroup = promptIfRequired(groupNames, "Group: ");
+            var selectedGroup = promptIfRequired(groupNames, "Group: ", edit?.Group);
 
             breadcrumbs += $" >> {selectedGroup}";
 
@@ -188,7 +241,7 @@ namespace condeco_cli
                                 .OrderBy(name => name)
                                 .ToList();
 
-            var selectedFloor = promptIfRequired(floorNames, "Floor: ");
+            var selectedFloor = promptIfRequired(floorNames, "Floor: ", edit?.Floor);
 
             breadcrumbs += $" >> {selectedFloor}";
 
@@ -204,7 +257,7 @@ namespace condeco_cli
                                         .OrderBy(name => name)
                                         .ToList();
 
-            var selectedWorkspaceType = promptIfRequired(workspaceTypeNames, "Workspace Type: ");
+            var selectedWorkspaceType = promptIfRequired(workspaceTypeNames, "Workspace Type: ", edit?.WorkspaceType);
 
             breadcrumbs += $" >> {selectedWorkspaceType}";
 
@@ -224,25 +277,26 @@ namespace condeco_cli
                                 .Select(room => room.Name)
                                 .ToList();
 
-            var selectedRoom = promptIfRequired(roomNames, "Room Name: ");
+            var selectedRoom = promptIfRequired(roomNames, "Room Name: ", edit?.Desk);
 
 
 
 
             var daysOfWeek = Enum
-                                .GetValues(typeof(DayOfWeek))
+                                .GetValues<DayOfWeek>()
                                 .Cast<DayOfWeek>()
                                 .OrderBy(d => (d - DayOfWeek.Monday + 7) % 7)
                                 .Select(day => day.ToString())
                                 .ToList();
 
-            var selectedDays = AnsiConsole
-                                    .Prompt(
-                                        new MultiSelectionPrompt<string>()
-                                            .Title("Days: ")
-                                            .InstructionsText("[grey](Press <space> to selected a day, <enter> to accept)[/]")
-                                            .AddChoices(daysOfWeek))
-                                    .ToList();
+            var daysPrompt = new MultiSelectionPrompt<string>()
+                                .Title("Days: ")
+                                .InstructionsText("[grey](Press <space> to selected a day, <enter> to accept)[/]")
+                                .AddChoices(daysOfWeek);
+
+            edit?.Days.ForEach(day => daysPrompt.Select(day));
+
+            var selectedDays = AnsiConsole.Prompt(daysPrompt).ToList();
 
             var canBookForOthers = condeco.CanBookForOthers(selectedLocation, selectedWorkspaceType, selectedGroup);
             var canBookForExternalUser = condeco.CanBookForOthersExternal(selectedLocation, selectedWorkspaceType, selectedGroup);
@@ -273,6 +327,7 @@ namespace condeco_cli
                     Desk = selectedRoom,
                     Days = selectedDays,
                     BookFor = bookFor,
+                    ExcludeDates = []
                 };
             }
             else
@@ -447,8 +502,17 @@ namespace condeco_cli
 
         public void Run()
         {
+            if (config.UpdateSettings.AutoUpdate)
+            {
+                var updated = HandleCheckForUpdates(pauseOnNoUpdate: false);
+                if (updated)
+                {
+                    Environment.Exit(0);
+                }
+            }
+
             if (string.IsNullOrEmpty(config.Account.BaseUrl)) CollectBaseUrl();
-            if (string.IsNullOrEmpty(config.Account.Username) && string.IsNullOrEmpty(config.Account.Token)) CollectCreds();
+            if (!config.Account.IsConfigured) CollectCreds();
 
             ICondeco? condeco = null;
 
@@ -458,21 +522,78 @@ namespace condeco_cli
 
                 var loggedIn = false;
 
-                AnsiConsole
-                    .Status()
-                    .AutoRefresh(true)
-                    .Spinner(Spinner.Known.Default)
-                    .Start("[yellow]Logging in[/]", ctx =>
+                //A returning SSO account skips CollectCreds (creds already stored), so detection hasn't
+                //run this session. Re-detect quietly to get the SSO config that drives the sign-in.
+                if (detectedSsoConfig == null && config.Account.IsSsoAccount && condeco is CondecoMobile mobileDetect)
+                {
+                    var detectOut = Console.Out;
+                    Console.SetOut(new StringWriter());
+                    try
                     {
-                        if (!string.IsNullOrEmpty(config.Account.Username))
+                        detectedSsoConfig = mobileDetect.DetectSso();
+                    }
+                    finally
+                    {
+                        Console.SetOut(detectOut);
+                    }
+                }
+
+                if (detectedSsoConfig != null && condeco is CondecoMobile mobile)
+                {
+                    AnsiConsole.MarkupLine("[yellow]Starting SSO login...[/]");
+
+                    var originalOut = Console.Out;
+                    var ssoDiagnostics = new StringWriter();
+                    Console.SetOut(ssoDiagnostics);
+
+                    bool ssoSuccess;
+                    string ssoError;
+                    SsoTokens? tokens;
+                    try
+                    {
+                        (ssoSuccess, ssoError, tokens) = mobile.SsoLogIn(
+                            detectedSsoConfig,
+                            config.Account.RefreshToken,
+                            () =>
+                            {
+                                Console.SetOut(originalOut);
+                                var code = AnsiConsole.Ask<string>("Paste the redirect URL (or just the code):");
+                                Console.SetOut(ssoDiagnostics);
+                                return code;
+                            },
+                            display: line => { Console.SetOut(originalOut); AnsiConsole.MarkupLine(Markup.Escape(line)); Console.SetOut(ssoDiagnostics); });
+                    }
+                    finally
+                    {
+                        Console.SetOut(originalOut);
+                    }
+
+                    loggedIn = ssoSuccess;
+
+                    if (loggedIn && tokens != null)
+                    {
+                        config.Account.RefreshToken = tokens.RefreshToken ?? "";
+                        config.Save();
+                        AnsiConsole.MarkupLine("[grey][[SSO]] Tokens saved to config.[/]");
+                    }
+                    else if (!loggedIn)
+                    {
+                        AnsiConsole.MarkupLine($"[red]SSO login failed: {Markup.Escape(ssoError)}[/]");
+                    }
+
+                    detectedSsoConfig = null;
+                }
+                else
+                {
+                    AnsiConsole
+                        .Status()
+                        .AutoRefresh(true)
+                        .Spinner(Spinner.Known.Default)
+                        .Start("[yellow]Logging in[/]", ctx =>
                         {
                             (loggedIn, _) = condeco.LogIn(config.Account.Username, config.Account.Password);
-                        }
-                        else if (!string.IsNullOrEmpty(config.Account.Token))
-                        {
-                            (loggedIn, _) = condeco.LogIn(config.Account.Token);
-                        }
-                    });
+                        });
+                }
 
                 if (loggedIn)
                 {
@@ -493,31 +614,51 @@ namespace condeco_cli
 
             if (condeco == null) return;
 
+            var configSlug = Scheduler.GetConfigSlug(config.ConfigFilename);
+
             while (true)
             {
                 AnsiConsole.Clear();
 
-                PrintBookings(config.Bookings, null, condeco.GetFullName());
+                PrintBookings(config.Bookings, null, condeco);
 
                 var addBooking = "Add a new booking";
                 var editBooking = "Edit a booking";
                 var deleteBooking = "Delete a booking";
                 var quit = "Quit";
 
-                string[] actionChoices;
-                if (config.Bookings.Count == 0)
+                var autobookSchedule = Scheduler.GetSchedule("booking", configSlug);
+                var checkinSchedule = Scheduler.GetSchedule("checkin", configSlug);
+
+                var scheduledBookingLabel = autobookSchedule != null
+                    ? $"Scheduled booking ({autobookSchedule.Summary})"
+                    : "Schedule booking (not configured)";
+
+                var scheduledCheckinLabel = checkinSchedule != null
+                    ? $"Scheduled check in ({checkinSchedule.Summary})"
+                    : "Schedule check in (not configured)";
+
+                var checkForUpdates = "Check for updates";
+                var autoUpdateLabel = config.UpdateSettings.AutoUpdate
+                    ? "Automatic updates (on)"
+                    : "Automatic updates (off)";
+
+                var bookingChoices = new List<string> { addBooking };
+                if (config.Bookings.Count > 0)
                 {
-                    actionChoices = [addBooking, quit];
-                }
-                else
-                {
-                    //edit is not very helpful because SpectreConsole's SelectPrompt doesn't support Default Values. See: https://github.com/spectreconsole/spectre.console/issues/508
-                    actionChoices = [addBooking, deleteBooking, quit];
+                    bookingChoices.Add(editBooking);
+                    bookingChoices.Add(deleteBooking);
                 }
 
                 AnsiConsole.MarkupLine("");
-                var selectedAction = AnsiConsole.Prompt(new SelectionPrompt<string>()
-                                                                .AddChoices(actionChoices));
+                var prompt = new SelectionPrompt<string>()
+                    .Mode(SelectionMode.Leaf)
+                    .AddChoiceGroup("Bookings", bookingChoices)
+                    .AddChoiceGroup("Scheduling", [scheduledBookingLabel, scheduledCheckinLabel])
+                    .AddChoiceGroup("Updates", [checkForUpdates, autoUpdateLabel])
+                    .AddChoices([quit]);
+
+                var selectedAction = AnsiConsole.Prompt(prompt);
 
                 if (selectedAction == addBooking)
                 {
@@ -541,9 +682,6 @@ namespace condeco_cli
                     if (!selectedBooking.Equals("Cancel"))
                     {
                         var booking = bookingsLookup[selectedBooking];
-
-                        AnsiConsole.Clear();
-                        PrintBookings(config.Bookings, booking.AutogenName, condeco.GetFullName());
                         PromptForBookingDetails(condeco, booking);
                         config.Save();
                     }
@@ -569,6 +707,32 @@ namespace condeco_cli
                     }
                 }
 
+                if (selectedAction == scheduledBookingLabel)
+                {
+                    HandleScheduleMenu("booking", configSlug, autobookSchedule, condeco);
+                }
+
+                if (selectedAction == scheduledCheckinLabel)
+                {
+                    HandleScheduleMenu("checkin", configSlug, checkinSchedule, condeco);
+                }
+
+                if (selectedAction == checkForUpdates)
+                {
+                    var updated = HandleCheckForUpdates();
+                    if (updated)
+                    {
+                        condeco.LogOut();
+                        Environment.Exit(0);
+                    }
+                }
+
+                if (selectedAction == autoUpdateLabel)
+                {
+                    config.UpdateSettings.AutoUpdate = !config.UpdateSettings.AutoUpdate;
+                    config.Save();
+                }
+
                 if (selectedAction == quit)
                 {
                     condeco.LogOut();
@@ -577,25 +741,291 @@ namespace condeco_cli
             }
         }
 
-        private static void PrintBookings(List<Booking> bookings, string? highlightBooking, string? currentUserFullName)
+        void HandleScheduleMenu(string taskType, string configSlug, ScheduleInfo? existing, ICondeco condeco)
+        {
+            var friendlyName = taskType == "booking" ? "booking" : "checkin";
+
+            if (existing != null)
+            {
+                AnsiConsole.MarkupLine($"[yellow]Scheduled {friendlyName}: {existing.Summary}[/]");
+                AnsiConsole.MarkupLine("");
+
+                var editStr = "Edit schedule";
+                var deleteStr = "Delete schedule";
+                var cancelStr = "Cancel";
+
+                var action = AnsiConsole.Prompt(new SelectionPrompt<string>()
+                    .AddChoices([editStr, deleteStr, cancelStr]));
+
+                if (action == editStr)
+                {
+                    try
+                    {
+                        var (days, time) = PromptForSchedule(taskType, condeco, existing);
+                        var exePath = Environment.ProcessPath ?? "condeco-cli";
+                        var configPath = Path.GetFullPath(config.ConfigFilename);
+                        Scheduler.CreateOrUpdateSchedule(taskType, configSlug, days, time, exePath, configPath, options.API.ToString());
+                        AnsiConsole.MarkupLine($"[lime]Schedule updated.[/]");
+                    }
+                    catch (Exception ex)
+                    {
+                        AnsiConsole.MarkupLine($"[red]Failed to update schedule: {Markup.Escape(ex.Message)}[/]");
+                    }
+                    WaitForKeypress();
+                }
+                else if (action == deleteStr)
+                {
+                    var confirm = AnsiConsole.Confirm($"Delete the scheduled {friendlyName}?", false);
+                    if (confirm)
+                    {
+                        try
+                        {
+                            Scheduler.DeleteSchedule(taskType, configSlug);
+                            AnsiConsole.MarkupLine($"[lime]Schedule deleted.[/]");
+                        }
+                        catch (Exception ex)
+                        {
+                            AnsiConsole.MarkupLine($"[red]Failed to delete schedule: {Markup.Escape(ex.Message)}[/]");
+                        }
+                        WaitForKeypress();
+                    }
+                }
+            }
+            else
+            {
+                try
+                {
+                    var (days, time) = PromptForSchedule(taskType, condeco, null);
+                    var exePath = Environment.ProcessPath ?? "condeco-cli";
+                    var configPath = Path.GetFullPath(config.ConfigFilename);
+                    Scheduler.CreateOrUpdateSchedule(taskType, configSlug, days, time, exePath, configPath, options.API.ToString());
+                    AnsiConsole.MarkupLine($"[lime]Schedule created.[/]");
+                }
+                catch (Exception ex)
+                {
+                    AnsiConsole.MarkupLine($"[red]Failed to create schedule: {Markup.Escape(ex.Message)}[/]");
+                }
+                WaitForKeypress();
+            }
+        }
+
+        //Returns true if an update was installed, in which case the program must exit.
+        //(The single-file bundle loads assemblies lazily from the exe path, so the process must not continue running after the swap.)
+        bool HandleCheckForUpdates(bool pauseOnNoUpdate = true)
+        {
+            AnsiConsole.MarkupLine("Checking for updates...");
+
+            try
+            {
+                //The release binaries are large, so allow more than the default 100 second timeout
+                using var httpClient = new HttpClient()
+                {
+                    Timeout = TimeSpan.FromMinutes(10)
+                };
+
+                var (Release, Error) = GitHubRelease.FetchLatest(httpClient);
+                var release = Release;
+                if (release == null)
+                {
+                    AnsiConsole.MarkupLine($"[yellow]Could not check for updates: {Markup.Escape(Error ?? "Unknown error")}[/]");
+                    if (pauseOnNoUpdate)
+                    {
+                        WaitForKeypress();
+                    }
+                    return false;
+                }
+
+                var latestVersion = release.GetVersion();
+                if (latestVersion == null)
+                {
+                    AnsiConsole.MarkupLine("[yellow]Could not parse the latest version.[/]");
+                    if (pauseOnNoUpdate)
+                    {
+                        WaitForKeypress();
+                    }
+                    return false;
+                }
+
+                if (!UpdateChecker.IsNewerVersion(Program.PROGRAM_VERSION, latestVersion))
+                {
+                    AnsiConsole.MarkupLine($"[lime]You are on the latest version ({Program.PROGRAM_VERSION}).[/]");
+                    if (pauseOnNoUpdate)
+                    {
+                        WaitForKeypress();
+                    }
+                    return false;
+                }
+
+                var updater = PlatformUpdater.Create();
+                if (updater == null)
+                {
+                    AnsiConsole.MarkupLine("[yellow]Auto-update is not supported on this platform.[/]");
+                    if (pauseOnNoUpdate)
+                    {
+                        WaitForKeypress();
+                    }
+                    return false;
+                }
+
+                var versionStr = latestVersion.ToString();
+
+                AnsiConsole.MarkupLine($"[lime]A new version is available: {versionStr} (current version: {Program.PROGRAM_VERSION})[/]");
+
+                if (!string.IsNullOrWhiteSpace(release.Body))
+                {
+                    AnsiConsole.MarkupLine("");
+                    AnsiConsole.MarkupLine("[bold]Release notes:[/]");
+                    AnsiConsole.MarkupLine(Markup.Escape(release.Body.Trim()));
+                    AnsiConsole.MarkupLine("");
+                }
+
+                var isBlocked = UpdateChecker.IsVersionBlocked(latestVersion, config.UpdateSettings.FailedVersions);
+                if (isBlocked)
+                {
+                    AnsiConsole.MarkupLine($"[yellow]Version {versionStr} was previously attempted but failed.[/]");
+                }
+
+                var confirm = AnsiConsole.Confirm($"Update to {versionStr}?", true);
+                if (!confirm)
+                {
+                    return false;
+                }
+
+                AnsiConsole.MarkupLine("Downloading update...");
+                var (Outcome, Message) = UpdateChecker.DownloadAndInstall(httpClient, release, updater);
+
+                if (Outcome == UpdateOutcome.Success)
+                {
+                    if (isBlocked)
+                    {
+                        config.UpdateSettings.FailedVersions.Remove(versionStr);
+                        config.Save();
+                    }
+                    AnsiConsole.MarkupLine($"[lime]{Markup.Escape(Message)}[/]");
+                    AnsiConsole.MarkupLine("condeco-cli will now exit. Please start it again to use the new version.");
+                    WaitForKeypress();
+                    return true;
+                }
+                else if (Outcome == UpdateOutcome.Failed)
+                {
+                    if (!isBlocked)
+                    {
+                        config.UpdateSettings.FailedVersions.Add(versionStr);
+                        config.Save();
+                    }
+                    AnsiConsole.MarkupLine($"[red]{Markup.Escape(Message)}[/]");
+                }
+                else
+                {
+                    AnsiConsole.MarkupLine($"[yellow]{Markup.Escape(Message)}[/]");
+                }
+            }
+            catch (Exception ex)
+            {
+                AnsiConsole.MarkupLine($"[red]Update check failed: {Markup.Escape(ex.Message)}[/]");
+            }
+
+            WaitForKeypress();
+            return false;
+        }
+
+        static (DayOfWeek[]? Days, TimeOnly Time) PromptForSchedule(string taskType, ICondeco condeco, ScheduleInfo? existing)
+        {
+            DayOfWeek[]? days;
+            TimeOnly defaultTime;
+
+            if (taskType == "booking")
+            {
+                DayOfWeek suggestedDay;
+                if (existing != null)
+                {
+                    suggestedDay = ParseFirstDay(existing.Days);
+                }
+                else
+                {
+                    try
+                    {
+                        suggestedDay = condeco.GetRolloverDay();
+                    }
+                    catch
+                    {
+                        suggestedDay = DayOfWeek.Sunday;
+                    }
+                }
+
+                defaultTime = existing?.Time ?? new TimeOnly(23, 58);
+
+                var daysOfWeek = Enum.GetValues<DayOfWeek>()
+                    .Cast<DayOfWeek>()
+                    .OrderBy(d => (d - DayOfWeek.Monday + 7) % 7)
+                    .Select(d => d.ToString())
+                    .ToList();
+
+                var dayPrompt = new SelectionPrompt<string>()
+                    .Title("Run booking on which day?");
+
+                var currentDayStr = suggestedDay.ToString();
+                var choices = daysOfWeek.ToList();
+                if (choices.Remove(currentDayStr))
+                    choices.Insert(0, currentDayStr + " (suggested)");
+                dayPrompt.AddChoices(choices);
+
+                var selectedDay = AnsiConsole.Prompt(dayPrompt);
+                if (selectedDay.EndsWith(" (suggested)"))
+                    selectedDay = selectedDay[..^" (suggested)".Length];
+
+                days = [Enum.Parse<DayOfWeek>(selectedDay)];
+            }
+            else
+            {
+                days = null; // daily
+                defaultTime = existing?.Time ?? new TimeOnly(8, 0);
+            }
+
+            var timeStr = AnsiConsole.Ask("Run at what time? (HH:mm)", defaultTime.ToString("HH:mm"));
+            var time = TimeOnly.Parse(timeStr);
+
+            return (days, time);
+        }
+
+        static DayOfWeek ParseFirstDay(string daysStr)
+        {
+            var token = daysStr.Split(',')[0].Trim();
+            foreach (DayOfWeek d in Enum.GetValues<DayOfWeek>())
+            {
+                if (d.ToString().StartsWith(token, StringComparison.OrdinalIgnoreCase))
+                    return d;
+            }
+            return DayOfWeek.Sunday;
+        }
+
+        private static void PrintBookings(List<Booking> bookings, string? highlightBooking, ICondeco condeco)
         {
             if (bookings.Count == 0) return;
 
             var table = new Table()
                             .AddColumns(bookings.Select(booking => booking.AutogenName.Equals(highlightBooking) ? $"[yellow]{booking.AutogenName}[/]" : booking.AutogenName).ToArray())
+                                .AddRow(bookings.Select(booking =>
+                                {
+                                    var bookingFor = booking.GetBookingForFullName(condeco);
+
+                                    var cells = booking.AutogenName.Equals(highlightBooking) ?
+                                        $"[yellow]{bookingFor}[/]" :
+                                        $"{bookingFor}";
+                                    return cells;
+
+                                }).ToArray())
+                                .AddRow(bookings.Select(_ => "").ToArray())
                                 .AddRow(bookings.Select(booking => booking.AutogenName.Equals(highlightBooking) ? $"[yellow]{booking.Country}[/]" : booking.Country).ToArray())
                                 .AddRow(bookings.Select(booking => booking.AutogenName.Equals(highlightBooking) ? $"[yellow]{booking.Location}[/]" : booking.Location).ToArray())
                                 .AddRow(bookings.Select(booking => booking.AutogenName.Equals(highlightBooking) ? $"[yellow]{booking.Group}[/]" : booking.Group).ToArray())
                                 .AddRow(bookings.Select(booking => booking.AutogenName.Equals(highlightBooking) ? $"[yellow]{booking.Floor}[/]" : booking.Floor).ToArray())
                                 .AddRow(bookings.Select(booking => booking.AutogenName.Equals(highlightBooking) ? $"[yellow]{booking.WorkspaceType}[/]" : booking.WorkspaceType).ToArray())
                                 .AddRow(bookings.Select(booking => booking.AutogenName.Equals(highlightBooking) ? $"[yellow]{booking.Desk}[/]" : booking.Desk).ToArray())
-                                .AddRow(bookings.Select(booking => booking.AutogenName.Equals(highlightBooking) ?
-                                    $"[yellow]{(booking.BookFor == null || string.IsNullOrEmpty(booking.BookFor.UserId) ? currentUserFullName : booking.BookFor.FirstName + " " + booking.BookFor.LastName)}[/]" :
-                                    $"{(booking.BookFor == null || string.IsNullOrEmpty(booking.BookFor.UserId) ? currentUserFullName : booking.BookFor.FirstName + " " + booking.BookFor.LastName)}").ToArray())
                                 .AddRow(bookings.Select(_ => "").ToArray());
 
             var daysOfWeek = Enum
-                                .GetValues(typeof(DayOfWeek))
+                                .GetValues<DayOfWeek>()
                                 .Cast<DayOfWeek>()
                                 .OrderBy(d => (d - DayOfWeek.Monday + 7) % 7)
                                 .ToList();
@@ -613,7 +1043,7 @@ namespace condeco_cli
                                         if (booking.Days.Contains(dayOfWeek.ToString()))
                                         {
                                             dayStr = dayStr.PadRight(longestDayOfWeek + 3);
-                                            dayStr += "✓";  //√
+                                            dayStr += OperatingSystem.IsLinux() ? "√" : "✓";
                                         }
 
                                         if (booking.AutogenName.Equals(highlightBooking)) dayStr = $"[yellow]{dayStr}[/]";
@@ -626,6 +1056,12 @@ namespace condeco_cli
                 });
 
             AnsiConsole.Write(table);
+        }
+
+        static void WaitForKeypress()
+        {
+            AnsiConsole.MarkupLine("[grey]Press any key to continue...[/]");
+            Console.ReadKey(true);
         }
     }
 }

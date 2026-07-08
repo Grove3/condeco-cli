@@ -1,4 +1,5 @@
 ﻿using condeco_cli.Model;
+using condeco_cli.Updating;
 using libCondeco;
 using libCondeco.Extensions;
 using libCondeco.Model.People;
@@ -13,11 +14,11 @@ namespace condeco_cli.Config
 {
     public class CondecoCliConfig
     {
-        private readonly string configFilename;
+        public readonly string ConfigFilename;
 
-        public CondecoCliConfig(string configFilename)
+        public CondecoCliConfig(string ConfigFilename)
         {
-            this.configFilename = configFilename;
+            this.ConfigFilename = ConfigFilename;
             Reload();
         }
 
@@ -27,6 +28,8 @@ namespace condeco_cli.Config
         };
 
         public List<Booking> Bookings { get; private set; } = [];
+
+        public UpdateSettings UpdateSettings { get; set; } = new();
 
         public void Save()
         {
@@ -39,11 +42,9 @@ namespace condeco_cli.Config
                 ini["Account"]["Username"] = Account.Username;
                 ini["Account"]["Password"] = Account.Password;
             }
-            else if (!string.IsNullOrEmpty(Account.Token))
+            else if (!string.IsNullOrEmpty(Account.RefreshToken))
             {
-                {
-                    ini["Account"]["Token"] = Account.Token;
-                }
+                ini["Account"]["RefreshToken"] = Account.RefreshToken;
             }
 
             var bookingNumber = 1;
@@ -76,19 +77,35 @@ namespace condeco_cli.Config
                         section["BookFor_Email"] = booking.BookFor.EmailAddress;
                         section["BookFor_IsExternal"] = booking.BookFor.IsExternal;
                     }
+
+                    if (booking.ExcludeDates.Count > 0)
+                    {
+                        var excludeDatesString = booking
+                                                    .ExcludeDates
+                                                    .Select(range => $"{range.FromDate} - {range.ToDate}")
+                                                    .ToString(", ");
+
+                        section["Exclude_Dates"] = excludeDatesString;
+                    }
                 });
 
+            ini["Updates"]["AutoUpdate"] = UpdateSettings.AutoUpdate.ToString();
+            if (UpdateSettings.FailedVersions.Count > 0)
+            {
+                ini["Updates"]["FailedVersions"] = string.Join(",", UpdateSettings.FailedVersions);
+            }
+
             var iniStr = ini.ToString();
-            File.WriteAllText(configFilename, iniStr);
+            File.WriteAllText(ConfigFilename, iniStr);
         }
 
         public void Reload()
         {
             var ini = new Ini();
 
-            if (File.Exists(configFilename))
+            if (File.Exists(ConfigFilename))
             {
-                ini.Parse(File.ReadAllText(configFilename));
+                ini.Parse(File.ReadAllText(ConfigFilename));
             }
 
             Account = new Account()
@@ -102,9 +119,9 @@ namespace condeco_cli.Config
                 Account.Username = ini["Account"]["Username"];
                 Account.Password = ini["Account"]["Password"];
             }
-            else if (!string.IsNullOrEmpty(ini["Account"]["Token"]))
+            else
             {
-                Account.Token = ini["Account"]["Token"];
+                Account.RefreshToken = ini["Account"]["RefreshToken"] ?? "";
             }
 
             Bookings = ini
@@ -126,6 +143,28 @@ namespace condeco_cli.Config
                                 };
                             }
 
+                            List<(DateOnly FromDate, DateOnly ToDate)> excludeDates;
+                            var excludeDatesString = section["Exclude_Dates"];
+                            if (string.IsNullOrEmpty(excludeDatesString))
+                            {
+                                excludeDates = [];
+                            }
+                            else
+                            {
+                                excludeDates = excludeDatesString
+                                                .Split(",")
+                                                .Select(pair =>
+                                                {
+                                                    var tokens = pair.Split(" - ", StringSplitOptions.None);
+                                                    if (tokens.Length < 2)
+                                                        throw new FormatException($"Invalid Exclude_Dates entry: '{pair}'. Expected format: 'yyyy-MM-dd - yyyy-MM-dd'.");
+                                                    var fromDate = DateOnly.Parse(tokens[0].Trim());
+                                                    var toDate = DateOnly.Parse(tokens[1].Trim());
+                                                    return (fromDate, toDate);
+                                                })
+                                                .ToList();
+                            }
+
                             return new Booking()
                             {
                                 AutogenName = $"Booking {index + 1}",
@@ -136,10 +175,22 @@ namespace condeco_cli.Config
                                 WorkspaceType = section["WorkspaceType"],
                                 Desk = section["Desk"],
                                 Days = section["Days"].Split(",", StringSplitOptions.TrimEntries).ToList(),
-                                BookFor = bookFor
+                                BookFor = bookFor,
+                                ExcludeDates = excludeDates
                             };
                         })
                         .ToList();
+
+            var autoUpdateStr = ini["Updates"]["AutoUpdate"];
+            var failedVersionsStr = ini["Updates"]["FailedVersions"];
+
+            UpdateSettings = new UpdateSettings
+            {
+                AutoUpdate = bool.TryParse(autoUpdateStr, out var au) && au,
+                FailedVersions = string.IsNullOrEmpty(failedVersionsStr)
+                    ? []
+                    : failedVersionsStr.Split(",", StringSplitOptions.TrimEntries).ToList()
+            };
         }
     }
 }

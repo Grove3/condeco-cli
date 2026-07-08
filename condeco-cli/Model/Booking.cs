@@ -18,7 +18,16 @@ namespace condeco_cli.Model
         public required string WorkspaceType;
         public required string Desk;
         public required List<string> Days = [];
+        public required List<(DateOnly FromDate, DateOnly ToDate)> ExcludeDates = [];
 
         public BookFor? BookFor = null;
+
+        public string GetBookingForFullName(ICondeco condeco)
+        {
+            if (BookFor == null || string.IsNullOrEmpty(BookFor.UserId))
+                return condeco.GetFullName();
+
+            return BookFor.FirstName + " " + BookFor.LastName;
+        }
     }
 }
